@@ -26,6 +26,7 @@ SOCKET_TIMEOUT = 3.0
 PROCESS_TIMEOUT = 12.0
 MAX_BUNDLE_BYTES = 128 * 1024
 MAX_HEADER_BYTES = 16 * 1024
+MAX_INTERIM_RESPONSES = 4
 STAGE_NAMES = ("dns", "tcp", "tls", "http")
 POLICY = {
     "method": "HEAD",
@@ -295,11 +296,12 @@ def _tls(target, connections):
     }
 
 
-def _read_headers(connection):
+def _read_headers(connection, deadline=None, limit=MAX_HEADER_BYTES):
     # Read one byte at a time: never receive response body bytes past CRLFCRLF.
     data = bytearray()
-    deadline = time.monotonic() + SOCKET_TIMEOUT
-    while len(data) < MAX_HEADER_BYTES:
+    if deadline is None:
+        deadline = time.monotonic() + SOCKET_TIMEOUT
+    while len(data) < limit:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError()
@@ -320,7 +322,19 @@ def _http(target, connection):
     request = f"HEAD {target['path']} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Network-Xray/1\r\nConnection: close\r\n\r\n"
     connection.settimeout(SOCKET_TIMEOUT)
     connection.sendall(request.encode("ascii"))
-    lines = _read_headers(connection).split("\r\n")
+    # Skip interim 1xx responses such as 103 Early Hints (RFC 9110 15.2); the
+    # final response follows on the same connection. All header blocks share
+    # one deadline and the 16 KiB header budget.
+    deadline = time.monotonic() + SOCKET_TIMEOUT
+    budget = MAX_HEADER_BYTES
+    for _ in range(MAX_INTERIM_RESPONSES + 1):
+        block = _read_headers(connection, deadline, budget)
+        budget -= len(block)
+        if not re.match(r"HTTP/1\.[01] 1(?!01)[0-9]{2}(?: |\r\n)", block):
+            break
+    else:
+        raise ValueError("Too many interim HTTP responses")
+    lines = block.split("\r\n")
     match = re.fullmatch(r"HTTP/1\.[01] ([2-5][0-9]{2})(?: ([\x20-\x7e\x80-\xff]*))?", lines[0])
     if not match:
         raise ValueError("Malformed or unsupported HTTP status line")
